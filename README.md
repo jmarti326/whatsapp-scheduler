@@ -23,8 +23,9 @@ A WhatsApp bot for automating team scheduling reminders and attendance polls usi
 
 ### Prerequisites
 
-- Node.js 20+
+- Node.js 22
 - A WhatsApp account to link
+- A random `SESSION_SECRET` and initial `ADMIN_USER` / `ADMIN_PASS`
 
 ### Local Setup
 
@@ -33,6 +34,9 @@ git clone https://github.com/jmarti326/whatsapp-scheduler.git
 cd whatsapp-scheduler
 npm install
 mkdir -p data
+export SESSION_SECRET="$(openssl rand -hex 32)"
+export ADMIN_USER="admin"
+read -rs -p "Initial admin password: " ADMIN_PASS; echo; export ADMIN_PASS
 node src/index.js
 ```
 
@@ -42,11 +46,19 @@ node src/index.js
 
 ### Docker
 
+Configure `SESSION_SECRET`, `ADMIN_USER`, and `ADMIN_PASS` in your environment
+or an appropriately protected `.env` file before starting. Public first-user
+setup is disabled. Password changes invalidate existing sessions, including the
+current session; sign in again afterward.
+If an older Container App deployment set `ADMIN_USER` without an `adminPass`,
+check whether its initial admin used the former placeholder password and rotate it.
+
 ```bash
 docker compose up --build -d
 ```
 
-The web UI is available at http://localhost:3000.
+The web UI is bound to the host's loopback interface at http://localhost:3000.
+Use an SSH tunnel or a properly configured HTTPS reverse proxy for remote access.
 
 ## Configuration
 
@@ -64,16 +76,20 @@ On first run, update the **Group JID** in Settings (or directly in the database)
 | `APP_ROLE` | `all` | `all` · `api` (Vercel) · `worker` (Azure Container Apps) |
 | `WORKER_TRIGGER_SECRET` | — | Shared bearer secret protecting the worker's `POST /internal/drain` endpoint. Set the **same** value on the worker and the frontend |
 | `WORKER_TRIGGER_URL` | — | *(frontend only)* Public base URL of the worker, e.g. `https://team-scheduler-worker.<region>.azurecontainerapps.io`. The frontend calls it to push queued sends on demand |
-| `PENDING_SENDS_POLL_MS` | `0` | Optional safety-net poll for queued sends. `0` = disabled (pure push). Set e.g. `900000` (15 min) so a missed trigger self-heals, at the cost of waking the DB on that cadence |
+| `PENDING_SENDS_POLL_MS` | `900000` | Queue safety-net poll (15 min). `0` disables automatic retries and risks stranded messages |
 | `GROUP_SYNC_MIN_INTERVAL_MS` | `3600000` | Minimum gap between WhatsApp group re-syncs per account. Prevents rewriting group rows on every reconnect (saves Neon compute) |
 | `GROUP_ALLOWLIST` | — | Comma-separated group **names and/or JIDs** to track. Unset/empty = track all participating groups (original behavior). Matching is case-insensitive and tolerant of extra whitespace and dash variants (`–`/`—` → `-`). Only matched groups are written to `wa_account_groups` / `groups_cache`, so the portal's group picker is scoped to these. Example: `Audio Visual - IPR,Test Group Chat` |
 | `STATUS_WRITE_DEBOUNCE_MS` | `20000` | Debounce window for persisting connection status. Collapses transient reconnect flaps into a single DB write |
 
 ### How queued "send now" works (and why the DB stays cheap)
 
-The scheduled **8:00 AM / 3:00 PM** messages are fired by in-process `cron` inside
-the worker and never touch the database queue — their reliability is independent
-of any polling.
+Scheduled messages are fired by in-process `cron` inside the worker. If the
+worker is running but WhatsApp is disconnected, confirmed-unsent messages are
+queued for retry until midnight Puerto Rico time. Ambiguous failures are marked
+failed for manual review to avoid duplicate messages. Jobs missed while the
+worker itself is stopped are not automatically recovered. Items left in
+`processing` by a worker crash require manual review before any resend, because
+the delivery outcome may be unknown.
 
 The `pending_sends` queue exists only because the **portal runs on Vercel**
 (`APP_ROLE=api`), which has no WhatsApp connection. When you click "send now":
@@ -83,10 +99,9 @@ The `pending_sends` queue exists only because the **portal runs on Vercel**
    `APP_ROLE=worker`), authenticated with `WORKER_TRIGGER_SECRET`.
 3. The worker drains the queue and sends via WhatsApp — within seconds.
 
-Because this is **push, not poll**, the worker does not query Postgres on a timer,
-so Neon can scale to zero between real events. This is what keeps the project
-inside (or near) the Neon free-tier compute allowance. `PENDING_SENDS_POLL_MS`
-is only an optional fallback for a dropped trigger call.
+The worker also polls the queue every 15 minutes by default and on startup.
+This improves recovery but consumes some Neon compute. Only known-unsent
+sends are retried; expired and ambiguous failures require review.
 
 > The worker Container App must have **external ingress enabled** on its `PORT`
 > so Vercel can reach `/internal/drain`. The endpoint only accepts authenticated

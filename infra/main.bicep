@@ -26,9 +26,6 @@ param vmSize string = 'Standard_B1s'
 @description('Allowed source CIDR for SSH access (default: any)')
 param sshAllowedCidr string = '*'
 
-@description('Allowed source CIDR for web UI access (default: any)')
-param webAllowedCidr string = '*'
-
 @description('Tags for all resources')
 param tags object = {
   project: 'whatsapp-scheduler'
@@ -59,32 +56,6 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
           sourcePortRange: '*'
           destinationPortRange: '22'
           sourceAddressPrefix: sshAllowedCidr
-          destinationAddressPrefix: '*'
-        }
-      }
-      {
-        name: 'AllowHTTP'
-        properties: {
-          priority: 200
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourcePortRange: '*'
-          destinationPortRange: '80'
-          sourceAddressPrefix: webAllowedCidr
-          destinationAddressPrefix: '*'
-        }
-      }
-      {
-        name: 'AllowHTTPS'
-        properties: {
-          priority: 210
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourcePortRange: '*'
-          destinationPortRange: '443'
-          sourceAddressPrefix: webAllowedCidr
           destinationAddressPrefix: '*'
         }
       }
@@ -208,5 +179,5 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-03-01' = {
 // --- Outputs ---
 output publicIpAddress string = publicIp.properties.ipAddress
 output sshCommand string = 'ssh ${adminUsername}@${publicIp.properties.ipAddress}'
-output webUrl string = 'http://${publicIp.properties.ipAddress}'
+output tunnelCommand string = 'ssh -L 3000:localhost:3000 ${adminUsername}@${publicIp.properties.ipAddress}'
 output vmResourceId string = vm.id

@@ -11,6 +11,20 @@ const AUTH_BASE = path.join(__dirname, '..', 'data', 'auth_info')
 
 // In-memory state per account
 const connections = new Map() // accountId → { socket, status, priority, label }
+const connectionAttempts = new Map()
+const generations = new Map()
+const reconnectTimers = new Map()
+const accountOperations = new Map()
+
+function withAccountOperation(accountId, operation) {
+    const previous = accountOperations.get(accountId) || Promise.resolve()
+    const current = previous.catch(() => {}).then(operation)
+    accountOperations.set(accountId, current)
+    current.finally(() => {
+        if (accountOperations.get(accountId) === current) accountOperations.delete(accountId)
+    }).catch(() => {})
+    return current
+}
 
 // Poll-vote handler, registered once via attachPollListeners. Stored at module
 // scope so it can be (re)wired onto every new socket — including the fresh
@@ -52,19 +66,8 @@ function wirePollListener(accountId, socket, label) {
 /**
  * Pre-send failure types that are safe to failover (message was NOT delivered)
  */
-const SAFE_FAILOVER_ERRORS = [
-    'Bot is not connected',
-    'not connected',
-    'Connection Closed',
-    'connection closed',
-    'logged out',
-    'Stream Errored',
-    'Timed Out',
-]
-
 function isSafeToFailover(err) {
-    const msg = err?.message || ''
-    return SAFE_FAILOVER_ERRORS.some(s => msg.toLowerCase().includes(s.toLowerCase()))
+    return err?.safeToRetry === true
 }
 
 /**
@@ -88,12 +91,41 @@ async function connectAll() {
 /**
  * Connect a single account by its DB row.
  */
-async function connectOne(account, options = {}) {
+function connectOne(account, options = {}) {
+    const existing = connections.get(account.id)
+    if (existing && ['connecting', 'connected'].includes(existing.status)) return Promise.resolve(existing.socket)
+    if (connectionAttempts.has(account.id)) return connectionAttempts.get(account.id)
+    clearTimeout(reconnectTimers.get(account.id))
+    reconnectTimers.delete(account.id)
+    const generation = generations.get(account.id) || 0
+    const attempt = createConnection(account, options, generation)
+    connectionAttempts.set(account.id, attempt)
+    attempt.finally(() => {
+        if (connectionAttempts.get(account.id) === attempt) connectionAttempts.delete(account.id)
+    }).catch(() => {})
+    return attempt
+}
+
+function scheduleReconnect(account, options, generation, delay) {
+    if ((generations.get(account.id) || 0) !== generation || reconnectTimers.has(account.id)) return
+    const timer = setTimeout(async () => {
+        reconnectTimers.delete(account.id)
+        if ((generations.get(account.id) || 0) !== generation) return
+        try {
+            await connectOne(account, options)
+        } catch (err) {
+            console.error(`[CONN-MGR] Reconnect failed for "${account.label}":`, err.message)
+            scheduleReconnect(account, options, generation, Math.min(delay * 2, 300000))
+        }
+    }, delay)
+    reconnectTimers.set(account.id, timer)
+}
+
+async function createConnection(account, options, generation) {
     const {
         default: makeWASocket,
         useMultiFileAuthState,
         DisconnectReason,
-        fetchLatestBaileysVersion,
         makeCacheableSignalKeyStore,
     } = await loadBaileys()
     const authPath = path.join(AUTH_BASE, account.id)
@@ -102,13 +134,12 @@ async function connectOne(account, options = {}) {
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(authPath)
-    const { version } = await fetchLatestBaileysVersion()
+    if ((generations.get(account.id) || 0) !== generation) return null
 
     const registrationMethod = options.registrationMethod || (account.phone_number ? 'phone' : 'qr')
     const needsPairing = registrationMethod === 'phone' && !!account.phone_number && !state.creds.registered
 
     const socket = makeWASocket({
-        version,
         logger,
         auth: {
             creds: state.creds,
@@ -137,7 +168,7 @@ async function connectOne(account, options = {}) {
                 if (!isPairingRequestStillNeeded(connections.get(account.id), socket)) return
                 const phone = account.phone_number.replace(/[^0-9]/g, '')
                 const code = await socket.requestPairingCode(phone)
-                console.log(`[CONN-MGR] 📱 Account "${account.label}" pairing code: ${code}`)
+                console.log(`[CONN-MGR] 📱 Pairing code generated for "${account.label}"`)
                 await updateAccountStatus(account.id, 'waiting_for_pairing', null, code)
             } catch (err) {
                 console.error(`[CONN-MGR] Failed pairing for "${account.label}":`, err.message)
@@ -149,7 +180,7 @@ async function connectOne(account, options = {}) {
     socket.ev.on('connection.update', async (update) => {
         const { connection, lastDisconnect, qr } = update
         const conn = connections.get(account.id)
-        if (!conn) return
+        if (!conn || conn.socket !== socket || (generations.get(account.id) || 0) !== generation) return
 
         if (qr && registrationMethod === 'qr') {
             try {
@@ -169,12 +200,17 @@ async function connectOne(account, options = {}) {
             conn.status = 'connected'
             console.log(`[CONN-MGR] ✅ "${account.label}" connected (priority ${account.priority})`)
             const connectedPhone = String(socket.user?.id || '').split(':')[0].replace(/[^0-9]/g, '') || null
-            const db = await getDb()
-            if (connectedPhone) {
-                await db.run('UPDATE wa_accounts SET phone_number = ? WHERE id = ?', connectedPhone, account.id)
+            try {
+                const db = await getDb()
+                if (connectedPhone) {
+                    await db.run('UPDATE wa_accounts SET phone_number = ? WHERE id = ?', connectedPhone, account.id)
+                }
+                await clearRegistrationArtifacts(account.id)
+            } catch (err) {
+                console.error(`[CONN-MGR] Failed to update connected account "${account.label}":`, err.message)
             }
-            await clearRegistrationArtifacts(account.id)
-            scheduleStatusWrite(account.id, 'connected')
+            if (connections.get(account.id)?.socket !== socket) return
+            scheduleStatusWrite(account.id, 'connected', null)
             // Sync groups for this account, but not on every reconnect — group
             // membership rarely changes, and rewriting ~100 rows on each of the
             // frequent WhatsApp reconnects keeps Postgres (Neon) needlessly busy.
@@ -191,7 +227,7 @@ async function connectOne(account, options = {}) {
             if (statusCode !== DisconnectReason.loggedOut) {
                 const delay = statusCode === 408 || statusCode === 503 ? 15000 : 5000
                 console.log(`[CONN-MGR] 🔄 Reconnecting "${account.label}" in ${delay / 1000}s...`)
-                setTimeout(() => connectOne(account, { registrationMethod }), delay)
+                scheduleReconnect(account, { registrationMethod }, generation, delay)
             } else {
                 conn.status = 'logged_out'
                 scheduleStatusWrite(account.id, 'logged_out', reason)
@@ -199,7 +235,9 @@ async function connectOne(account, options = {}) {
         }
     })
 
-    socket.ev.on('creds.update', saveCreds)
+    socket.ev.on('creds.update', () => {
+        saveCreds().catch(err => console.error(`[CONN-MGR] Failed to save credentials for "${account.label}":`, err.message))
+    })
 
     return socket
 }
@@ -208,7 +246,11 @@ async function connectOne(account, options = {}) {
  * Clear persisted credentials for an account and start a fresh registration
  * without deleting its label, phone number, or priority.
  */
-async function restartRegistration(accountId, registrationMethod = 'phone') {
+function restartRegistration(accountId, registrationMethod = 'phone') {
+    return withAccountOperation(accountId, () => restartRegistrationUnlocked(accountId, registrationMethod))
+}
+
+async function restartRegistrationUnlocked(accountId, registrationMethod) {
     const db = await getDb()
     const account = await db.get('SELECT * FROM wa_accounts WHERE id = ?', accountId)
     if (!account) throw new Error('Account not found')
@@ -234,17 +276,39 @@ async function restartRegistration(accountId, registrationMethod = 'phone') {
     return connectOne(registrationAccount, { registrationMethod })
 }
 
+function reconnectOne(accountId) {
+    return withAccountOperation(accountId, async () => {
+        const db = await getDb()
+        const account = await db.get('SELECT * FROM wa_accounts WHERE id = ?', accountId)
+        if (!account) throw new Error('Account not found')
+        await disconnectOne(accountId)
+        return connectOne(account)
+    })
+}
+
 /**
  * Disconnect a specific account.
  */
 async function disconnectOne(accountId) {
+    generations.set(accountId, (generations.get(accountId) || 0) + 1)
+    clearTimeout(reconnectTimers.get(accountId))
+    reconnectTimers.delete(accountId)
+    clearTimeout(statusWriteTimers.get(accountId))
+    statusWriteTimers.delete(accountId)
+    statusWriteDesired.delete(accountId)
     const conn = connections.get(accountId)
-    if (!conn) return
-    try {
-        conn.socket.end()
-    } catch {}
     connections.delete(accountId)
+    if (conn) {
+        try {
+            conn.socket.end()
+        } catch {}
+    }
+    const pending = connectionAttempts.get(accountId)
+    if (pending) {
+        try { await pending } catch {}
+    }
     await updateAccountStatus(accountId, 'disconnected')
+    await persistAggregateStatus()
 }
 
 /**
@@ -285,7 +349,7 @@ async function sendWithFailover(targetJid, messageType, sendFn) {
     const db = await getDb()
 
     if (sockets.length === 0) {
-        throw new Error('No connected accounts available to send message')
+        throw Object.assign(new Error('No connected accounts available to send message'), { safeToRetry: true })
     }
 
     const errors = []
@@ -389,7 +453,11 @@ async function registerAccount(label, phoneNumber, priority) {
 /**
  * Remove an account — disconnect, delete auth, remove from DB.
  */
-async function removeAccount(accountId) {
+function removeAccount(accountId) {
+    return withAccountOperation(accountId, () => removeAccountUnlocked(accountId))
+}
+
+async function removeAccountUnlocked(accountId) {
     await disconnectOne(accountId)
 
     const authPath = path.join(AUTH_BASE, accountId)
@@ -622,6 +690,7 @@ function getAllConnections() {
 module.exports = {
     connectAll,
     connectOne,
+    reconnectOne,
     restartRegistration,
     disconnectOne,
     getHealthySockets,

@@ -21,6 +21,15 @@ function getToday() {
     return new Date().toLocaleDateString('en-CA', { timeZone: 'America/Puerto_Rico' })
 }
 
+function localDay(value) {
+    const date = value instanceof Date ? value : new Date(String(value).replace(' ', 'T') + (String(value).includes('T') ? '' : 'Z'))
+    return Number.isNaN(date.getTime()) ? null : date.toLocaleDateString('en-CA', { timeZone: 'America/Puerto_Rico' })
+}
+
+function isConnected() {
+    return ['connected', 'degraded'].includes(getStatus())
+}
+
 function messageKey(type, date) {
     return `${date}:${type}`
 }
@@ -49,12 +58,19 @@ async function sendScheduledMessage(type, buildFn, forceSend = false, dateOverri
         return { skipped: true, key }
     }
 
-    if (getStatus() !== 'connected') {
+    if (!isConnected()) {
         console.log(`[SCHEDULER] ❌ Bot not connected, skipping: ${type}`)
-        return { error: 'Bot not connected' }
+        return { error: 'Bot not connected', retryable: true }
     }
 
     try {
+        const db = await getDb()
+        if (typeof groupJid !== 'string' || !/^\d+(?:-\d+)?@g\.us$/.test(groupJid)) {
+            return { error: 'Group is not in the approved group list' }
+        }
+        if (!await db.get('SELECT 1 FROM wa_account_groups WHERE group_jid = ?', groupJid)) {
+            return { error: 'Group is not in the approved group list', retryable: true }
+        }
         if (type === 'thursday-poll') {
             const today2 = dateOverride || getToday()
             const { pollName, values, mentions } = await buildThursdayPoll(today2)
@@ -87,7 +103,7 @@ async function sendScheduledMessage(type, buildFn, forceSend = false, dateOverri
         }
     } catch (err) {
         console.error(`[SCHEDULER] ❌ Failed to send ${type}:`, err.message)
-        return { error: err.message }
+        return { error: err.message, ...(err.safeToRetry ? { retryable: true } : {}) }
     }
 }
 
@@ -102,9 +118,9 @@ async function sendPersonalDMs(today, dayType) {
         return { skipped: true }
     }
 
-    if (getStatus() !== 'connected') {
+    if (!isConnected()) {
         console.log(`[SCHEDULER] ❌ Bot not connected, skipping personal DMs`)
-        return { error: 'Bot not connected' }
+        return { error: 'Bot not connected', retryable: true }
     }
 
     try {
@@ -132,6 +148,16 @@ async function sendPersonalDMs(today, dayType) {
     }
 }
 
+async function queueConfirmedUnsent(type, date, result) {
+    if (!result?.retryable) return
+    const db = await getDb()
+    await db.run(
+        'INSERT INTO pending_sends (type, date, force_send) VALUES (?, ?, ?)',
+        type, date, 0
+    )
+    console.log(`[SCHEDULER] Queued ${type} for same-day retry`)
+}
+
 function startScheduler() {
     // Initialize poll tracking tables
     initPollTracking().catch(err => console.error('[SCHEDULER] Poll tracking init error:', err.message))
@@ -139,33 +165,35 @@ function startScheduler() {
     // Monday 8:00 AM AST — Weekly summary + personal DMs for Thursday team
     cron.schedule('0 8 * * 1', async () => {
         console.log('[CRON] Monday summary triggered')
-        await sendScheduledMessage('monday-summary', buildMondaySummary)
+        const today = getToday()
+        await queueConfirmedUnsent('monday-summary', today, await sendScheduledMessage('monday-summary', buildMondaySummary))
     }, { timezone: 'America/Puerto_Rico' })
 
     // Wednesday 8:00 AM AST — Thursday reminder + personal DMs to Thursday team
     cron.schedule('0 8 * * 3', async () => {
         console.log('[CRON] Wednesday reminder triggered')
         const today = getToday()
-        await sendScheduledMessage('wednesday-reminder', buildWednesdayReminder)
+        await queueConfirmedUnsent('wednesday-reminder', today, await sendScheduledMessage('wednesday-reminder', buildWednesdayReminder))
         // Send individual DMs to Thursday team after group message
-        setTimeout(() => sendPersonalDMs(today, 'thursday'), 5000)
+        setTimeout(() => sendPersonalDMs(today, 'thursday').then(result => queueConfirmedUnsent('personal-dm-thursday', today, result)).catch(console.error), 5000)
     }, { timezone: 'America/Puerto_Rico' })
 
     // Thursday 8:00 AM AST — Attendance poll
     cron.schedule('0 8 * * 4', async () => {
         console.log('[CRON] Thursday poll triggered')
-        await sendScheduledMessage('thursday-poll', null)
+        const today = getToday()
+        await queueConfirmedUnsent('thursday-poll', today, await sendScheduledMessage('thursday-poll', null))
     }, { timezone: 'America/Puerto_Rico' })
 
     // Saturday 8:00 AM AST — Sunday reminder + poll + personal DMs to Sunday team
     cron.schedule('0 8 * * 6', async () => {
         console.log('[CRON] Saturday reminder + poll triggered')
         const today = getToday()
-        await sendScheduledMessage('saturday-reminder', buildSaturdayReminder)
+        await queueConfirmedUnsent('saturday-reminder', today, await sendScheduledMessage('saturday-reminder', buildSaturdayReminder))
         setTimeout(async () => {
-            await sendScheduledMessage('saturday-poll', null)
+            await queueConfirmedUnsent('saturday-poll', today, await sendScheduledMessage('saturday-poll', null))
             // Send individual DMs to Sunday team after group messages
-            setTimeout(() => sendPersonalDMs(today, 'sunday'), 5000)
+            setTimeout(() => sendPersonalDMs(today, 'sunday').then(result => queueConfirmedUnsent('personal-dm-sunday', today, result)).catch(console.error), 5000)
         }, 3000)
     }, { timezone: 'America/Puerto_Rico' })
 
@@ -175,13 +203,10 @@ function startScheduler() {
     //
     // Primary path is PUSH: the frontend calls POST /internal/drain right after
     // enqueuing, so a "send now" fires immediately (see src/trigger + routes.js).
-    // Polling is therefore DISABLED by default — a frequent poll keeps the
-    // Postgres compute permanently awake and prevents Neon from scaling to zero.
-    //
-    // PENDING_SENDS_POLL_MS is an OPTIONAL safety net for a lost trigger call.
-    // Default 0 (off). Set e.g. 900000 (15 min) if you want missed webhooks to
-    // self-heal at the cost of waking the DB on that cadence.
-    const pollMs = parseInt(process.env.PENDING_SENDS_POLL_MS ?? '0', 10)
+    // The safety-net poll defaults to 15 minutes. Set it to 0 to disable it,
+    // accepting that pending sends may remain stranded after a missed trigger.
+    const pollMs = parseInt(process.env.PENDING_SENDS_POLL_MS ?? '900000', 10)
+    processPendingSends().catch(err => console.error('[QUEUE] Startup drain failed:', err.message))
     if (pollMs > 0) {
         setInterval(processPendingSends, pollMs)
         console.log(`[SCHEDULER] 📥 Queue safety-net poll every ${pollMs / 1000}s`)
@@ -236,18 +261,31 @@ async function processPendingSends() {
         }
 
         for (const item of pending) {
-            const result = await sendScheduledMessage(
-                item.type, buildFns[item.type],
-                item.force_send, item.date, item.group_jid
+            const claim = await db.run(
+                "UPDATE pending_sends SET status = 'processing' WHERE id = ? AND status = 'pending'",
+                item.id
             )
+            if (!claim.changes) continue
+            const createdDay = localDay(item.created_at)
+            let result
+            let status
+            if (!createdDay || createdDay !== getToday()) {
+                result = { error: 'Expired: same-day retry window ended' }
+                status = 'expired'
+            } else {
+                result = item.type.startsWith('personal-dm-')
+                    ? await sendPersonalDMs(item.date, item.type.slice('personal-dm-'.length))
+                    : await sendScheduledMessage(item.type, buildFns[item.type], item.force_send, item.date, item.group_jid)
+                status = result.retryable ? 'pending' : result.error ? 'failed' : 'done'
+            }
             await db.run(
-                "UPDATE pending_sends SET status = 'done', result = ?, processed_at = datetime('now') WHERE id = ?",
-                JSON.stringify(result), item.id
+                "UPDATE pending_sends SET status = ?, result = ?, processed_at = datetime('now') WHERE id = ?",
+                status, JSON.stringify(result), item.id
             )
             console.log(`[QUEUE] Processed: ${item.type} → ${result.sent ? 'sent' : result.error || 'skipped'}`)
         }
     } catch (e) {
-        // Non-critical — will retry on next trigger/poll
+        console.error('[QUEUE] Drain failed:', e.message)
     } finally {
         draining = false
     }

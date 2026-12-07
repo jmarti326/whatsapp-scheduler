@@ -10,7 +10,6 @@ param adminPublicKey = '<YOUR_SSH_PUBLIC_KEY>'
 
 // Restrict access (set to your IP for better security, e.g. '203.0.113.50/32')
 param sshAllowedCidr = '*'
-param webAllowedCidr = '*'
 
 param tags = {
   project: 'whatsapp-scheduler'

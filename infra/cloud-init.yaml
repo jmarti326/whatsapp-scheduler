@@ -36,43 +36,15 @@ runcmd:
         container_name: whatsapp-scheduler
         restart: unless-stopped
         ports:
-          - "3000:3000"
+          - "127.0.0.1:3000:3000"
         volumes:
           - ./data:/app/data
         environment:
           - TZ=America/Puerto_Rico
           - PORT=3000
-    EOF
-
-  # Create Caddyfile for reverse proxy with auto-TLS
-  - |
-    cat > /opt/whatsapp-scheduler/Caddyfile << 'EOF'
-    :80 {
-        reverse_proxy localhost:3000
-    }
-    EOF
-
-  # Create Caddy docker-compose override for reverse proxy
-  - |
-    cat > /opt/whatsapp-scheduler/docker-compose.override.yml << 'EOF'
-    services:
-      caddy:
-        image: caddy:2-alpine
-        container_name: caddy-proxy
-        restart: unless-stopped
-        ports:
-          - "80:80"
-          - "443:443"
-        volumes:
-          - ./Caddyfile:/etc/caddy/Caddyfile
-          - caddy_data:/data
-          - caddy_config:/config
-        depends_on:
-          - whatsapp-scheduler
-
-    volumes:
-      caddy_data:
-      caddy_config:
+          - SESSION_SECRET=${SESSION_SECRET:?Set SESSION_SECRET in .env}
+          - ADMIN_USER=${ADMIN_USER:?Set ADMIN_USER in .env}
+          - ADMIN_PASS=${ADMIN_PASS:?Set ADMIN_PASS in .env}
     EOF
 
   # Create systemd service for auto-start on reboot

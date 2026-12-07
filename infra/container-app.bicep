@@ -106,14 +106,15 @@ resource workerApp 'Microsoft.App/containerApps@2023-05-01' = {
         {
           name: 'worker'
           image: containerImage
-          env: [
+          env: concat([
             { name: 'APP_ROLE', value: 'worker' }
             { name: 'DATABASE_URL', secretRef: 'database-url' }
             { name: 'SESSION_SECRET', secretRef: 'session-secret' }
+            { name: 'TZ', value: 'America/Puerto_Rico' }
+          ], !empty(adminUser) && !empty(adminPass) ? [
             { name: 'ADMIN_USER', value: adminUser }
             { name: 'ADMIN_PASS', secretRef: 'admin-pass' }
-            { name: 'TZ', value: 'America/Puerto_Rico' }
-          ]
+          ] : [])
           resources: {
             cpu: json('0.25')
             memory: '0.5Gi'

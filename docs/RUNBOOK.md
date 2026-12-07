@@ -16,7 +16,7 @@ Operational procedures for the WhatsApp Team Scheduler (**Project Levitas**).
 **Symptom.** In worker logs, every few seconds:
 
 ```
-[CONN-MGR] 📱 Account "Primary Account" pairing code: XXXXXXXX
+[CONN-MGR] 📱 Pairing code generated for "Primary Account"
 [CONN-MGR] ⚠️ "Primary Account" disconnected (code: 401, reason: Connection Failure)
 ```
 
@@ -53,7 +53,7 @@ If the portal-to-worker trigger is unavailable, use the manual recovery:
    ```powershell
    az containerapp revision restart -n team-scheduler-worker -g rg-ipr-church-scheduler --revision <latest-revision>
    ```
-4. Grab the fresh code (from the **portal** account page — zero lag — or from the logs) and enter it on the phone **within ~2 minutes**:
+4. Grab the fresh code from the admin-only **portal** account page and enter it on the phone **within ~2 minutes**:
    **WhatsApp → Settings → Linked Devices → Link a device → "Link with phone number instead"** → type the 8-character code.
 
 **Success looks like:**
@@ -96,7 +96,7 @@ disconnected (code: 515, reason: Stream Errored (restart required))   ← pairin
 **Checks.**
 1. Worker health: `GET https://<worker-fqdn>/health` should return `{"ok":true,"role":"worker"}`.
 2. Env parity: `WORKER_TRIGGER_URL` (Vercel) points at the worker FQDN, and `WORKER_TRIGGER_SECRET` matches across **Vercel, the Azure Container App, and the GitHub repo secret**.
-3. The trigger is best-effort (4 s timeout). If it fails, the row stays in `pending_sends` and is picked up by the hourly safety-net poll. Trigger it manually:
+3. The trigger is best-effort (4 s timeout). If it fails, the row stays in `pending_sends` and is picked up by the default 15-minute safety-net poll, until the end of the local day. Trigger it manually:
    ```powershell
    curl -X POST https://<worker-fqdn>/internal/drain -H "Authorization: Bearer <secret>"
    ```

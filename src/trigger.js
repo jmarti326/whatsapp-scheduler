@@ -24,7 +24,11 @@ function startWorkerServer() {
     const app = express()
     app.use(express.json({ limit: '8kb' }))
 
-    app.get('/health', (req, res) => res.json({ ok: true, role: 'worker' }))
+    app.get('/health', (req, res) => res.json({
+        ok: true,
+        role: 'worker',
+        connection: require('./connection-manager').getAggregateStatus(),
+    }))
 
     function requireTriggerAuth(req, res, next) {
         if (!SECRET) return res.status(503).json({ error: 'trigger not configured' })
@@ -48,17 +52,12 @@ function startWorkerServer() {
                     req.body?.registrationMethod || 'phone'
                 )
             } else {
-                const { getDb } = require('./db/index')
-                const db = await getDb()
-                const account = await db.get('SELECT * FROM wa_accounts WHERE id = ?', req.params.id)
-                if (!account) return res.status(404).json({ error: 'Account not found' })
-                await connectionManager.disconnectOne(req.params.id)
-                await connectionManager.connectOne(account)
+                await connectionManager.reconnectOne(req.params.id)
             }
             res.json({ ok: true, triggered: true })
         } catch (err) {
             console.error(`[WORKER] Account reconnect failed for ${req.params.id}:`, err.message)
-            res.status(500).json({ error: err.message })
+            res.status(err.message === 'Account not found' ? 404 : 500).json({ error: err.message })
         }
     })
 

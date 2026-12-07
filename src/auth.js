@@ -1,4 +1,5 @@
 const bcrypt = require('bcrypt')
+const crypto = require('crypto')
 const { getDb } = require('./db/index')
 
 const SALT_ROUNDS = 10
@@ -30,7 +31,11 @@ async function authenticate(username, password) {
     const user = await db.get('SELECT * FROM users WHERE username = ?', username)
     if (!user) return null
     if (!await bcrypt.compare(password, user.password_hash)) return null
-    return { id: user.id, username: user.username, is_admin: user.is_admin }
+    return { id: user.id, username: user.username, is_admin: user.is_admin, sessionVersion: sessionVersion(user.password_hash) }
+}
+
+function sessionVersion(passwordHash) {
+    return crypto.createHash('sha256').update(passwordHash).digest('hex')
 }
 
 async function getUsers() {
@@ -64,8 +69,21 @@ async function hasAnyUsers() {
     return !!row
 }
 
-function requireAuth(req, res, next) {
-    if (req.session && req.session.userId) return next()
+async function requireAuth(req, res, next) {
+    if (req.session && req.session.userId) {
+        try {
+            const db = await getDb()
+            const user = await db.get('SELECT id, username, is_admin, password_hash FROM users WHERE id = ?', req.session.userId)
+            if (user && req.session.sessionVersion === sessionVersion(user.password_hash)) {
+                req.session.username = user.username
+                req.session.isAdmin = user.is_admin
+                return next()
+            }
+            req.session.destroy(() => {})
+        } catch (err) {
+            return next(err)
+        }
+    }
     if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Unauthorized' })
     return res.redirect('/login')
 }

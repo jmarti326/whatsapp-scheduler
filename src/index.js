@@ -3,7 +3,7 @@ const session = require('express-session')
 const rateLimit = require('express-rate-limit')
 const path = require('path')
 const { getDb } = require('./db/index')
-const { initUsersTable, seedAdminFromEnv, requireAuth, hasAnyUsers, authenticate, createUser } = require('./auth')
+const { initUsersTable, seedAdminFromEnv, requireAuth, hasAnyUsers, authenticate } = require('./auth')
 const routes = require('./routes')
 
 // APP_ROLE controls what this process runs:
@@ -106,23 +106,18 @@ async function start() {
             req.session.userId = user.id
             req.session.username = user.username
             req.session.isAdmin = user.is_admin
+            req.session.sessionVersion = user.sessionVersion
             res.json({ success: true, username: user.username })
         })
     })
 
     app.get('/setup', async (req, res) => {
         if (await hasAnyUsers()) return res.redirect('/login')
-        res.sendFile(path.join(__dirname, '..', 'views', 'setup.html'))
+        res.status(403).send('Set ADMIN_USER and ADMIN_PASS in the server environment to create the initial administrator.')
     })
 
     app.post('/api/setup', authLimiter, async (req, res) => {
-        if (await hasAnyUsers()) return res.status(403).json({ error: 'Setup already complete' })
-        const { username, password } = req.body
-        if (!username || !password) return res.status(400).json({ error: 'Username and password required' })
-        if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' })
-        await createUser(username, password, 1)
-        console.log(`[AUTH] ✅ Initial admin "${username}" created via setup`)
-        res.json({ success: true })
+        res.status(403).json({ error: 'Public setup is disabled. Configure ADMIN_USER and ADMIN_PASS on the server.' })
     })
 
     app.post('/api/logout', (req, res) => {

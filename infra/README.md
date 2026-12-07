@@ -7,7 +7,7 @@ Azure Bicep templates for deploying the WhatsApp Scheduler to a Linux VM.
 | Resource | Details |
 |----------|---------|
 | Virtual Network | 10.0.0.0/16 with one subnet |
-| Network Security Group | SSH (22), HTTP (80), HTTPS (443) |
+| Network Security Group | SSH (22) only |
 | Public IP | Standard SKU, static |
 | Network Interface | With public IP attached |
 | Linux VM | Ubuntu 24.04 LTS, Standard_B1s |
@@ -51,7 +51,7 @@ Azure Bicep templates for deploying the WhatsApp Scheduler to a Linux VM.
 The VM will automatically:
 - Install Docker CE + Docker Compose
 - Create `/opt/whatsapp-scheduler/` with compose files
-- Set up Caddy as a reverse proxy (port 80 → app port 3000)
+- Bind the application to loopback only; use an SSH tunnel to reach it
 - Create a systemd service for auto-start on reboot
 
 ### First-time setup
@@ -64,6 +64,9 @@ ssh azureuser@<PUBLIC_IP>
 # Navigate to app directory
 cd /opt/whatsapp-scheduler
 
+# Configure SESSION_SECRET, ADMIN_USER and ADMIN_PASS in a root-protected .env
+# before starting. Do not put credentials in the repository.
+
 # Copy your existing data (auth + DB) from local machine:
 # From your local machine:
 # scp -r ./data azureuser@<PUBLIC_IP>:/opt/whatsapp-scheduler/
@@ -74,6 +77,9 @@ docker compose up -d
 # Check logs
 docker compose logs -f
 ```
+
+On your computer, use `ssh -L 3000:localhost:3000 azureuser@<PUBLIC_IP>`
+and open `http://localhost:3000`. Never expose the app's HTTP port directly.
 
 ### Updating the app
 
@@ -96,6 +102,7 @@ docker compose up -d
 ## Security notes
 
 - SSH: Key-only auth (no passwords)
-- Web: Behind Caddy reverse proxy
-- Restrict `sshAllowedCidr` and `webAllowedCidr` to your IP for best security
-- The app itself has no built-in auth — restrict via NSG or add auth in a future PR
+- Web: loopback only, accessed over an SSH tunnel
+- Restrict `sshAllowedCidr` to your IP
+- Changes to the template do not update previously deployed VMs automatically;
+  close any existing public HTTP/HTTPS rules and ports separately.

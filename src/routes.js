@@ -27,7 +27,7 @@ function sendScheduledMessage(...args) {
 }
 function getToday() {
     const sched = getSchedulerModule()
-    return sched ? sched.getToday() : new Date().toISOString().slice(0, 10)
+    return sched ? sched.getToday() : new Date().toLocaleDateString('en-CA', { timeZone: 'America/Puerto_Rico' })
 }
 function getGroupJid() {
     const sched = getSchedulerModule()
@@ -60,6 +60,22 @@ router.get('/api/status', async (req, res) => {
 
         // Use in-memory status if bot is local, otherwise read from DB
         let connection = getStatus()
+        let worker = connection ? 'reachable' : 'unknown'
+        if (!connection && process.env.WORKER_TRIGGER_URL) {
+            try {
+                const url = process.env.WORKER_TRIGGER_URL.replace(/\/+$/, '') + '/health'
+                const response = await fetch(url, { signal: AbortSignal.timeout(2000) })
+                const health = response.ok ? await response.json() : null
+                if (health?.ok && health.role === 'worker') {
+                    worker = 'reachable'
+                    if (['connected', 'degraded', 'disconnected'].includes(health.connection)) connection = health.connection
+                } else {
+                    worker = 'unreachable'
+                }
+            } catch {
+                worker = 'unreachable'
+            }
+        }
         if (!connection) {
             const row = await db.get("SELECT value FROM app_settings WHERE key = 'bot_status'")
             connection = row?.value || 'disconnected'
@@ -81,6 +97,7 @@ router.get('/api/status', async (req, res) => {
         res.json({
             version: appVersion,
             connection,
+            worker,
             groupJid,
             groupAlias: groupName,
             today: getToday(),
@@ -265,6 +282,13 @@ router.post('/api/send', async (req, res) => {
     if (!validTypes.includes(type)) {
         return res.status(400).json({ error: 'Invalid message type' })
     }
+    if (groupJid) {
+        const db = await getDb()
+        if (typeof groupJid !== 'string' || !/^\d+(?:-\d+)?@g\.us$/.test(groupJid) ||
+            !await db.get('SELECT 1 FROM wa_account_groups WHERE group_jid = ?', groupJid)) {
+            return res.status(400).json({ error: 'Group is not in the approved group list' })
+        }
+    }
 
     // If bot is local (worker/all mode), send directly
     const sched = getSchedulerModule()
@@ -277,6 +301,14 @@ router.post('/api/send', async (req, res) => {
             'saturday-poll': null,
         }
         const result = await sched.sendScheduledMessage(type, buildFns[type], force === true, date, groupJid)
+        if (result.retryable) {
+            const db = await getDb()
+            await db.run(
+                'INSERT INTO pending_sends (type, date, group_jid, force_send) VALUES (?, ?, ?, ?)',
+                type, date || getToday(), groupJid || null, force ? 1 : 0
+            )
+            return res.json({ queued: true, message: 'Queued for same-day retry' })
+        }
         return res.json(result)
     }
 
@@ -312,7 +344,7 @@ router.post('/api/personal/send', async (req, res) => {
     const targetDate = date || getToday()
     const type = dayType || 'thursday'
 
-    if (getStatus() !== 'connected') {
+    if (!['connected', 'degraded'].includes(getStatus())) {
         return res.status(503).json({ error: 'Bot not connected' })
     }
 
@@ -337,7 +369,7 @@ router.post('/api/personal/send', async (req, res) => {
 router.get('/api/settings', async (req, res) => {
     try {
         const db = await getDb()
-        const rows = await db.all('SELECT * FROM app_settings')
+        const rows = await db.all("SELECT * FROM app_settings WHERE key = 'group_jid'")
         const settings = {}
         rows.forEach(r => settings[r.key] = r.value)
         res.json(settings)
@@ -347,9 +379,15 @@ router.get('/api/settings', async (req, res) => {
 })
 
 router.post('/api/settings', async (req, res) => {
+    if (!req.session.isAdmin) return res.status(403).json({ error: 'Admin only' })
     try {
         const db = await getDb()
         const { key, value } = req.body
+        if (key !== 'group_jid' || typeof value !== 'string' || !/^\d+(?:-\d+)?@g\.us$/.test(value)) {
+            return res.status(400).json({ error: 'Invalid setting or group' })
+        }
+        const group = await db.get('SELECT 1 FROM wa_account_groups WHERE group_jid = ?', value)
+        if (!group) return res.status(400).json({ error: 'Group is not in the approved group list' })
         await db.run('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)', key, value)
         res.json({ success: true })
     } catch (err) {
@@ -369,7 +407,8 @@ router.get('/api/groups', async (req, res) => {
         const sock = getSocket()
         if (sock) {
             const groups = await sock.groupFetchAllParticipating()
-            const list = Object.values(groups).map(g => ({
+            const approved = new Set((await db.all('SELECT DISTINCT group_jid FROM wa_account_groups')).map(g => g.group_jid))
+            const list = Object.values(groups).filter(g => approved.has(g.id)).map(g => ({
                 jid: g.id,
                 name: g.subject,
                 alias: aliases[g.id] || null,
@@ -396,6 +435,7 @@ router.get('/api/groups', async (req, res) => {
 })
 
 router.post('/api/groups/alias', async (req, res) => {
+    if (!req.session.isAdmin) return res.status(403).json({ error: 'Admin only' })
     try {
         const db = await getDb()
         const { jid, alias } = req.body
@@ -598,10 +638,7 @@ router.post('/api/accounts/:id/reconnect', async (req, res) => {
         if ((process.env.APP_ROLE || 'all') === 'all') {
             const cm = require('./connection-manager')
             if (resetAuth) await cm.restartRegistration(req.params.id, registrationMethod)
-            else {
-                await cm.disconnectOne(req.params.id)
-                await cm.connectOne(account)
-            }
+            else await cm.reconnectOne(req.params.id)
         } else {
             const { fireAccountReconnectTrigger } = require('./trigger')
             const trigger = await fireAccountReconnectTrigger(req.params.id, resetAuth, registrationMethod)
@@ -625,6 +662,7 @@ router.post('/api/accounts/:id/reconnect', async (req, res) => {
 })
 
 router.get('/api/accounts/health', async (req, res) => {
+    if (!req.session.isAdmin) return res.status(403).json({ error: 'Admin only' })
     try {
         const db = await getDb()
         const accounts = await db.all(`
